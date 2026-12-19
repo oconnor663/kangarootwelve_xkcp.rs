@@ -44,8 +44,12 @@ mod ffi {
 mod test;
 
 use arrayvec::ArrayString;
+#[cfg(feature = "rayon")]
+use std::ffi::c_void;
 use std::fmt;
 use std::mem::MaybeUninit;
+#[cfg(feature = "rayon")]
+use std::ptr;
 
 /// The number of bytes hashed or output per block.
 pub const RATE: usize = 168; // (1600 - 256) / 8
@@ -85,8 +89,11 @@ pub fn hash(input: &[u8]) -> Hash {
 /// ```
 pub struct Hasher {
     instance: ffi::KangarooTwelve_Instance,
+    // C code stores a pointer to the pool, so it needs to be heap allocated. It would be
+    // convenient to use a Box, but it might be unsound to access raw pointers into a Box after the
+    // Box is moved. See https://github.com/oconnor663/kangarootwelve_xkcp.rs/issues/7.
     #[cfg(feature = "rayon")]
-    _pool: Option<Box<threadpool::RayonKTThreadPool>>,
+    pool: *mut threadpool::RayonKTThreadPool,
 }
 
 // SAFETY: `KangarooTwelve_Instance` contains raw pointers, so we need to explicitly declare `Send`
@@ -113,7 +120,7 @@ impl Hasher {
         Self {
             instance,
             #[cfg(feature = "rayon")]
-            _pool: None,
+            pool: ptr::null_mut(),
         }
     }
 
@@ -124,15 +131,17 @@ impl Hasher {
         // greater than 1. It would be a good idea for reviewers to verify this when revendoring
         // from upstream.
         let thread_count = 2;
-        let pool = Box::new(threadpool::RayonKTThreadPool::new());
+        // Again see https://github.com/oconnor663/kangarootwelve_xkcp.rs/issues/7 for the aliasing
+        // issues we avoid by managing this pool as a raw pointer. We need to free it in impl Drop.
+        let pool = Box::into_raw(Box::new(threadpool::RayonKTThreadPool::new()));
         let mut instance = MaybeUninit::uninit();
         let instance = unsafe {
             let ret = ffi::KangarooTwelve_Initialize_Threaded(
                 instance.as_mut_ptr(),
                 128,
                 0,
-                &threadpool::RAYON_THREADPOOL_API as *const _ as *const _,
-                &*pool as *const _ as *const _ as *mut _,
+                &raw const threadpool::RAYON_THREADPOOL_API as *const c_void,
+                pool as *mut c_void,
                 thread_count,
             );
             debug_assert_eq!(0, ret);
@@ -145,11 +154,7 @@ impl Hasher {
         debug_assert_eq!(instance.phase, 1);
         debug_assert_eq!(0, instance.finalNode.byteIOIndex);
         debug_assert_eq!(0, instance.finalNode.squeezing);
-        Self {
-            instance,
-            #[cfg(feature = "rayon")]
-            _pool: Some(pool),
-        }
+        Self { instance, pool }
     }
 
     /// Add input bytes to the hash state. You can call this any number of
@@ -240,22 +245,33 @@ impl Hasher {
     }
 }
 
+#[cfg(feature = "rayon")]
+impl Drop for Hasher {
+    fn drop(&mut self) {
+        if !self.pool.is_null() {
+            unsafe {
+                drop(Box::from_raw(self.pool));
+            }
+        }
+    }
+}
+
 impl Clone for Hasher {
     fn clone(&self) -> Self {
         #[cfg(feature = "rayon")]
-        let pool = Box::new(threadpool::RayonKTThreadPool::new());
+        let pool = Box::into_raw(Box::new(threadpool::RayonKTThreadPool::new()));
         #[allow(unused_mut)]
         let mut instance = self.instance;
         #[cfg(feature = "rayon")]
         {
             // The `threadpool_api` pointer is static, so it's still valid, but the
             // `threadpool_handle` pointer needs to point to the new pool.
-            instance.threadpool_handle = (&*pool) as *const _ as *const _ as *mut _;
+            instance.threadpool_handle = pool as *mut c_void;
         }
         Self {
             instance,
             #[cfg(feature = "rayon")]
-            _pool: Some(pool),
+            pool,
         }
     }
 }
